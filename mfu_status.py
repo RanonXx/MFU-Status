@@ -424,7 +424,7 @@ def main():
     ap.add_argument("--json", action="store_true", dest="as_json", help="вывести JSON")
     ap.add_argument("--url", help="полный URL, например http://printer:8000/")
     ap.add_argument("--suffix", help="суффикс FQDN, например .example.local")
-    ap.add_argument("--locations", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "printer_locations.xlsx"), help="XLSX с расположением принтеров")
+    ap.add_argument("--locations", default=r"\\En-msk-admins\Admin\расположение принтеров от 03.08.26.xlsx", help="сетевой XLSX с расположением принтеров")
     ap.add_argument("--console", action="store_true", help="использовать консольный режим")
     args = ap.parse_args()
 
