@@ -40,6 +40,7 @@ def load_printer_locations(path):
         shared = ["".join(node.itertext()) for node in shared_root.findall(f"{ns}si")]
         sheet = ET.fromstring(workbook.read("xl/worksheets/sheet1.xml"))
     result = {}
+    rows = []
     for row in sheet.findall(f".//{ns}row"):
         cells = {}
         for cell in row.findall(f"{ns}c"):
@@ -52,11 +53,21 @@ def load_printer_locations(path):
             if cell.get("t") == "s":
                 text = shared[int(text)]
             cells[col.group()] = text.strip()
-        number, location = cells.get("A"), cells.get("B")
-        if number and location:
-            match = re.search(r"\d+", number)
-            if match:
-                result[match.group()] = location
+        rows.append(cells)
+    location_columns = []
+    if len(rows) >= 2:
+        header = rows[1]
+        for column, value in header.items():
+            if value.casefold() == "где":
+                previous = chr(ord(column) - 1)
+                location_columns.append((previous, column))
+    for cells in rows[2:]:
+        for number_column, location_column in location_columns:
+            number, location = cells.get(number_column), cells.get(location_column)
+            if number and location:
+                match = re.search(r"\d+", number)
+                if match:
+                    result[match.group()] = location
     return result
 
 
@@ -244,8 +255,7 @@ def extract_canon_portal(page, url):
                 paper_state = "бумага есть, уровень низкий"
             else:
                 paper_state = "бумага есть"
-            data["paper"].append({"source": item.get("cstName", "Лоток"), "status": paper_state,
-                                  "size": item.get("pSizeName", ""), "paper_type": item.get("pTypeName", "")})
+            data["paper"].append({"source": item.get("cstName", "Лоток"), "status": paper_state})
 
     toner_match = re.search(r'var\s+tonerVolInfo\s*=\s*(\{[^}]*\})\s*;', page)
     if toner_match:
@@ -260,7 +270,20 @@ def extract_canon_portal(page, url):
     if error_match:
         error_codes = re.findall(r'0x[\da-f]+', error_match.group(1), re.I)
         if error_codes:
-            data["errors"].append("Обнаружены коды ошибок: " + ", ".join(error_codes))
+            messages = []
+            for code in error_codes:
+                normalized = int(code, 16)
+                if normalized in (0x01020400, 0x01020403):
+                    messages.append("Низкий уровень чёрного тонера")
+                elif normalized in (0x01020100, 0x01020103):
+                    messages.append("Низкий уровень голубого тонера")
+                elif normalized in (0x01020200, 0x01020203):
+                    messages.append("Низкий уровень пурпурного тонера")
+                elif normalized in (0x01020300, 0x01020303):
+                    messages.append("Низкий уровень жёлтого тонера")
+                else:
+                    messages.append("На аппарате есть активная ошибка")
+            data["errors"].extend(dict.fromkeys(messages))
     for toner in data["toner"]:
         data["errors"].append(f"Низкий уровень тонера: {toner['color']} — {toner['level_percent']}%")
     data["source"] = url
@@ -318,7 +341,7 @@ def query_device(hostname, args, suffix):
             for item in result["device_status"]:
                 print(f"{item['device']}: {item['status']}")
             for item in result["paper"]:
-                print(f"Бумага — {item['source']}: {item['status']} ({item['size']})")
+                print(f"Бумага — {item['source']}: {item['status']}")
             if result["toner"]:
                 for item in result["toner"]:
                     print(f"Низкий тонер — {item['color']}: {item['level_percent']}%")
