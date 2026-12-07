@@ -18,6 +18,8 @@ import re
 import sys
 import threading
 import tkinter as tk
+import zipfile
+import xml.etree.ElementTree as ET
 from contextlib import redirect_stdout, redirect_stderr
 from tkinter import messagebox, ttk
 from html.parser import HTMLParser
@@ -26,6 +28,36 @@ from urllib.parse import urljoin, urlparse, urlencode
 from urllib.request import (HTTPBasicAuthHandler, HTTPPasswordMgrWithDefaultRealm,
                             HTTPCookieProcessor, Request, build_opener)
 from http.cookiejar import CookieJar
+
+
+def load_printer_locations(path):
+    """Read Canon number-to-location pairs from the linked XLSX workbook."""
+    if not path or not os.path.exists(path):
+        return {}
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    with zipfile.ZipFile(path) as workbook:
+        shared_root = ET.fromstring(workbook.read("xl/sharedStrings.xml"))
+        shared = ["".join(node.itertext()) for node in shared_root.findall(f"{ns}si")]
+        sheet = ET.fromstring(workbook.read("xl/worksheets/sheet1.xml"))
+    result = {}
+    for row in sheet.findall(f".//{ns}row"):
+        cells = {}
+        for cell in row.findall(f"{ns}c"):
+            ref = cell.get("r", "")
+            col = re.match(r"[A-Z]+", ref)
+            value = cell.find(f"{ns}v")
+            if not col or value is None:
+                continue
+            text = value.text or ""
+            if cell.get("t") == "s":
+                text = shared[int(text)]
+            cells[col.group()] = text.strip()
+        number, location = cells.get("A"), cells.get("B")
+        if number and location:
+            match = re.search(r"\d+", number)
+            if match:
+                result[match.group()] = location
+    return result
 
 
 class PageParser(HTMLParser):
@@ -239,6 +271,9 @@ def query_device(hostname, args, suffix):
     # Суффикс передается сюда из одного экземпляра main и используется
     # повторно для каждого введенного имени МФУ.
     hostname = hostname.strip()
+    printer_number = re.search(r"(?:prn|printer)?(\d+)", hostname, re.I)
+    locations = load_printer_locations(getattr(args, "locations", None))
+    location = locations.get(printer_number.group(1)) if printer_number else None
     if suffix and "." not in hostname:
         hostname += suffix if suffix.startswith(".") else "." + suffix
     base = args.url or "http://" + hostname + ":8000"
@@ -274,10 +309,12 @@ def query_device(hostname, args, suffix):
     if "var tonerVolInfo" in page and "var cstInfo" in page:
         result = extract_canon_portal(page, current)
         result["hostname"] = parsed.hostname
+        result["location"] = location
         if args.as_json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             print(f"МФУ: {result['hostname']}")
+            print(f"Расположение: {result['location'] or 'не указано'}")
             for item in result["device_status"]:
                 print(f"{item['device']}: {item['status']}")
             for item in result["paper"]:
@@ -301,9 +338,11 @@ def query_device(hostname, args, suffix):
             except Exception: pass
         if len(pages) >= 8: break
     result = extract(pages); result["hostname"] = parsed.hostname; result["source_pages"] = [u for u, _ in pages]
+    result["location"] = location
     if args.as_json: print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print(f"МФУ: {result['hostname']}\nСостояние: {result['state']}")
+        print(f"Расположение: {result['location'] or 'не указано'}")
         print("Тонер:", ", ".join(f"{x['name']} — {x['level_percent']}%" for x in result["toner"]) or "не найден")
         print("Ошибки:", "; ".join(result["errors"]) or "нет данных/ошибок")
     return 0
@@ -360,6 +399,7 @@ def main():
     ap.add_argument("--json", action="store_true", dest="as_json", help="вывести JSON")
     ap.add_argument("--url", help="полный URL, например http://printer:8000/")
     ap.add_argument("--suffix", help="суффикс FQDN, например .example.local")
+    ap.add_argument("--locations", default="printer_locations.xlsx", help="XLSX с расположением принтеров")
     ap.add_argument("--console", action="store_true", help="использовать консольный режим")
     args = ap.parse_args()
 
