@@ -56,11 +56,13 @@ def load_printer_locations(path):
         rows.append(cells)
     location_columns = []
     if len(rows) >= 2:
+        manufacturer_header = rows[0]
         header = rows[1]
-        for column, value in header.items():
-            if value.casefold() == "где":
-                previous = chr(ord(column) - 1)
-                location_columns.append((previous, column))
+        for column, value in manufacturer_header.items():
+            if value.casefold() == "canon":
+                location_column = chr(ord(column) + 1)
+                if header.get(column, "").strip() in {"№", "№ ", "N", "No"} and header.get(location_column, "").casefold() == "где":
+                    location_columns.append((column, location_column))
     for cells in rows[2:]:
         for number_column, location_column in location_columns:
             number, location = cells.get(number_column), cells.get(location_column)
