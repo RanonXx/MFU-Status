@@ -296,9 +296,9 @@ def query_device(hostname, args, suffix):
     # Суффикс передается сюда из одного экземпляра main и используется
     # повторно для каждого введенного имени МФУ.
     hostname = hostname.strip()
-    printer_number = re.search(r"(?:prn|printer)?(\d+)", hostname, re.I)
+    printer_number = re.fullmatch(r"prn(\d+)(?:\..*)?", hostname, re.I)
     locations = load_printer_locations(getattr(args, "locations", None))
-    location = locations.get(printer_number.group(1)) if printer_number else None
+    location = locations.get(str(int(printer_number.group(1)))) if printer_number else None
     if suffix and "." not in hostname:
         hostname += suffix if suffix.startswith(".") else "." + suffix
     base = args.url or "http://" + hostname + ":8000"
@@ -339,7 +339,7 @@ def query_device(hostname, args, suffix):
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             print(f"МФУ: {result['hostname']}")
-            print(f"Расположение: {result['location'] or 'не указано'}")
+            print(f"Местоположение принтера: {result['location'] or 'не указано'}")
             for item in result["device_status"]:
                 print(f"{item['device']}: {item['status']}")
             for item in result["paper"]:
@@ -367,7 +367,7 @@ def query_device(hostname, args, suffix):
     if args.as_json: print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print(f"МФУ: {result['hostname']}\nСостояние: {result['state']}")
-        print(f"Расположение: {result['location'] or 'не указано'}")
+        print(f"Местоположение принтера: {result['location'] or 'не указано'}")
         print("Тонер:", ", ".join(f"{x['name']} — {x['level_percent']}%" for x in result["toner"]) or "не найден")
         print("Ошибки:", "; ".join(result["errors"]) or "нет данных/ошибок")
     return 0
@@ -404,7 +404,7 @@ def run_gui(args):
             return
         suffix = fields["Суффикс FQDN"].get().strip()
         url = fields["URL (необязательно)"].get().strip() or None
-        worker_args = argparse.Namespace(as_json=True, url=url,
+        worker_args = argparse.Namespace(as_json=False, url=url, locations=args.locations,
             username=fields["Логин"].get(), password=fields["Пароль"].get())
         button.configure(state="disabled")
         output.delete("1.0", tk.END); output.insert(tk.END, "Подключение...\n")
@@ -424,7 +424,7 @@ def main():
     ap.add_argument("--json", action="store_true", dest="as_json", help="вывести JSON")
     ap.add_argument("--url", help="полный URL, например http://printer:8000/")
     ap.add_argument("--suffix", help="суффикс FQDN, например .example.local")
-    ap.add_argument("--locations", default="printer_locations.xlsx", help="XLSX с расположением принтеров")
+    ap.add_argument("--locations", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "printer_locations.xlsx"), help="XLSX с расположением принтеров")
     ap.add_argument("--console", action="store_true", help="использовать консольный режим")
     args = ap.parse_args()
 
