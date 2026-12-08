@@ -220,6 +220,9 @@ def extract(pages):
 def extract_canon_portal(page, url):
     """Extract Canon Remote UI portal data embedded in its JavaScript."""
     data = {"device_status": [], "paper": [], "toner": [], "errors": []}
+    model_match = re.search(r'<th>\s*Device Name\s*:\s*</th>\s*<td>\s*(.*?)\s*</td>', page, re.I | re.S)
+    if model_match:
+        data["model"] = re.sub(r"\s+", " ", html.unescape(model_match.group(1))).strip()
     status_match = re.search(r'var\s+(prt|scn|fax)_status\s*=\s*"(\d+)"\s*;', page)
     status = int(status_match.group(2)) if status_match else None
     if status is not None:
@@ -339,6 +342,7 @@ def query_device(hostname, args, suffix):
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             print(f"МФУ: {result['hostname']}")
+            print(f"Модель: {result.get('model') or 'не указана'}")
             print(f"Местоположение принтера: {result['location'] or 'не указано'}")
             for item in result["device_status"]:
                 print(f"{item['device']}: {item['status']}")
@@ -379,7 +383,7 @@ def run_gui(args):
     root.geometry("760x520")
     frame = ttk.Frame(root, padding=12); frame.pack(fill="both", expand=True)
     fields = {}
-    labels = (("Суффикс FQDN", args.suffix or ""), ("Hostname МФУ", "prn82"),
+    labels = (("Суффикс FQDN", args.suffix or ""), ("МФУ", ""),
               ("URL (необязательно)", args.url or ""), ("Логин", ""), ("Пароль", ""))
     for row, (label, value) in enumerate(labels):
         ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=4)
@@ -388,17 +392,25 @@ def run_gui(args):
         fields[label] = entry
     frame.columnconfigure(1, weight=1)
     output = tk.Text(frame, height=20, wrap="word"); output.grid(row=6, column=0, columnspan=2, sticky="nsew", pady=(12, 0))
+    output.tag_configure("error", foreground="red")
     frame.rowconfigure(6, weight=1)
     button = ttk.Button(frame, text="Получить статус")
     button.grid(row=5, column=1, sticky="e", pady=8)
 
     def finish(text, failed=False):
-        output.delete("1.0", tk.END); output.insert(tk.END, text)
+        output.delete("1.0", tk.END)
+        lines = text.splitlines(keepends=True)
+        for line in lines:
+            is_error = line.startswith("Ошибки:") and not line.rstrip().endswith("нет данных/ошибок")
+            if is_error:
+                output.insert(tk.END, line, "error")
+            else:
+                output.insert(tk.END, line)
         button.configure(state="normal")
         if failed: messagebox.showerror("Ошибка", text)
 
     def start_query():
-        hostname = fields["Hostname МФУ"].get().strip()
+        hostname = fields["МФУ"].get().strip()
         if not hostname:
             messagebox.showwarning("Проверка", "Введите hostname МФУ")
             return
