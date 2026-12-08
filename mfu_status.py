@@ -386,16 +386,35 @@ def run_gui(args):
     labels = (("Суффикс FQDN", args.suffix or ""), ("МФУ", ""),
               ("URL (необязательно)", args.url or ""), ("Логин", ""), ("Пароль", ""))
     for row, (label, value) in enumerate(labels):
-        ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=4)
+        label_widget = ttk.Label(frame, text=label)
+        label_widget.grid(row=row, column=0, sticky="w", pady=4)
         entry = ttk.Entry(frame, width=58, show="*" if label == "Пароль" else "")
         entry.insert(0, value); entry.grid(row=row, column=1, sticky="ew", pady=4)
-        fields[label] = entry
+        fields[label] = (label_widget, entry)
+    advanced = tk.BooleanVar(value=False)
+    for name in ("Суффикс FQDN", "URL (необязательно)"):
+        fields[name][0].grid_remove()
+        fields[name][1].grid_remove()
     frame.columnconfigure(1, weight=1)
     output = tk.Text(frame, height=20, wrap="word"); output.grid(row=6, column=0, columnspan=2, sticky="nsew", pady=(12, 0))
     output.tag_configure("error", foreground="red")
     frame.rowconfigure(6, weight=1)
+    advanced_check = ttk.Checkbutton(frame, text="Дополнительные параметры", variable=advanced)
+    advanced_check.grid(row=5, column=0, sticky="w", pady=8)
     button = ttk.Button(frame, text="Получить статус")
     button.grid(row=5, column=1, sticky="e", pady=8)
+
+    def toggle_advanced():
+        for name in ("Суффикс FQDN", "URL (необязательно)"):
+            widgets = fields[name]
+            if advanced.get():
+                widgets[0].grid()
+                widgets[1].grid()
+            else:
+                widgets[0].grid_remove()
+                widgets[1].grid_remove()
+
+    advanced_check.configure(command=toggle_advanced)
 
     def finish(text, failed=False):
         output.delete("1.0", tk.END)
@@ -410,14 +429,14 @@ def run_gui(args):
         if failed: messagebox.showerror("Ошибка", text)
 
     def start_query():
-        hostname = fields["МФУ"].get().strip()
+        hostname = fields["МФУ"][1].get().strip()
         if not hostname:
             messagebox.showwarning("Проверка", "Введите hostname МФУ")
             return
-        suffix = fields["Суффикс FQDN"].get().strip()
-        url = fields["URL (необязательно)"].get().strip() or None
+        suffix = fields["Суффикс FQDN"][1].get().strip()
+        url = fields["URL (необязательно)"][1].get().strip() or None
         worker_args = argparse.Namespace(as_json=False, url=url, locations=args.locations,
-            username=fields["Логин"].get(), password=fields["Пароль"].get())
+            username=fields["Логин"][1].get(), password=fields["Пароль"][1].get())
         button.configure(state="disabled")
         output.delete("1.0", tk.END); output.insert(tk.END, "Подключение...\n")
         def worker():
