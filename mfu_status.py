@@ -8,6 +8,7 @@ the status pages and extracts common toner, state, and error labels.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import getpass
 import html
 import io
@@ -16,18 +17,164 @@ import base64
 import os
 import re
 import sys
+import ssl
 import threading
 import tkinter as tk
 import zipfile
 import xml.etree.ElementTree as ET
+try:
+    from PIL import Image, ImageTk
+except ImportError:
+    Image = ImageTk = None
 from contextlib import redirect_stdout, redirect_stderr
 from tkinter import messagebox, ttk
 from html.parser import HTMLParser
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlparse, urlencode
 from urllib.request import (HTTPBasicAuthHandler, HTTPPasswordMgrWithDefaultRealm,
-                            HTTPCookieProcessor, Request, build_opener)
+                            HTTPCookieProcessor, HTTPSHandler, Request, build_opener)
 from http.cookiejar import CookieJar
+
+
+def query_snmp_status(hostname):
+    """Read standard printer-MIB status, toner, and input-tray data."""
+    try:
+        from pysnmp.hlapi.v3arch.asyncio import (CommunityData, ContextData, ObjectIdentity,
+            ObjectType, SnmpEngine, UdpTransportTarget, bulk_walk_cmd, get_cmd)
+    except ImportError:
+        return None
+
+    async def read():
+        engine = SnmpEngine()
+        target = await UdpTransportTarget.create((hostname, 161), timeout=2, retries=1)
+        community = CommunityData("public", mpModel=1)
+        context = ContextData()
+
+        async def get_value(oid):
+            error, status, _, values = await get_cmd(engine, community, target, context,
+                ObjectType(ObjectIdentity(oid)))
+            if error or status:
+                return None
+            for _, value in values:
+                return value.prettyPrint()
+            return None
+
+        async def walk(root):
+            values = {}
+            async for error, status, _, bindings in bulk_walk_cmd(
+                engine, community, target, context, 0, 25,
+                ObjectType(ObjectIdentity(root)), lexicographicMode=False):
+                if error or status:
+                    break
+                for oid, value in bindings:
+                    values[str(oid)] = value.prettyPrint()
+            return values
+
+        model = await get_value("1.3.6.1.2.1.25.3.2.1.3.1") or await get_value("1.3.6.1.2.1.1.1.0")
+        hr_status = await get_value("1.3.6.1.2.1.25.3.5.1.1.1")
+        supplies = await walk("1.3.6.1.2.1.43.11.1.1")
+        inputs = await walk("1.3.6.1.2.1.43.8.2.1")
+        alerts = await walk("1.3.6.1.2.1.43.18.1.1")
+        engine.close_dispatcher()
+        return model, hr_status, supplies, inputs, alerts
+
+    try:
+        model, hr_status, supplies, inputs, alerts = asyncio.run(read())
+    except Exception:
+        return None
+    if not model:
+        return None
+
+    def table_values(values, root, column):
+        prefix = root + "." + str(column) + "."
+        return {oid[len(prefix):]: value for oid, value in values.items() if oid.startswith(prefix)}
+
+    supply_root = "1.3.6.1.2.1.43.11.1.1"
+    descriptions = table_values(supplies, supply_root, 6)
+    max_levels = table_values(supplies, supply_root, 8)
+    current_levels = table_values(supplies, supply_root, 9)
+    result = {"model": model, "device_status": [], "paper": [], "toner": [], "errors": [], "source": "SNMP"}
+    status_names = {"1": "другое состояние", "2": "неизвестно", "3": "ожидание", "4": "печать", "5": "прогрев"}
+    result["device_status"].append({"device": "Принтер", "status": status_names.get(hr_status, "неизвестно")})
+    for index, description in descriptions.items():
+        if description.startswith("0x"):
+            try:
+                description = bytes.fromhex(description[2:]).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                pass
+        if index not in current_levels or ("toner" not in description.casefold() and "тонер" not in description.casefold() and not re.match(r"TK-.*[CMYK]$", description, re.I)):
+            continue
+        try:
+            current, maximum = int(current_levels[index]), int(max_levels.get(index, "-1"))
+            if maximum > 0 and current >= 0:
+                percent = round(current * 100 / maximum)
+                match = re.search(r"(?:TK-\S+)([CMYK])$", description, re.I)
+                color = {"C": "Голубой", "M": "Пурпурный", "Y": "Жёлтый", "K": "Чёрный"}.get(match.group(1).upper(), description) if match else description
+                if not match and ("тонер-картридж" in description.casefold() or "toner cartridge" in description.casefold()):
+                    color = "Чёрный"
+                if percent <= 20:
+                    result["toner"].append({"color": color, "level_percent": percent})
+                    result["errors"].append(f"Низкий уровень тонера: {color} — {percent}%")
+        except ValueError:
+            continue
+    input_root = "1.3.6.1.2.1.43.8.2.1"
+    input_names = table_values(inputs, input_root, 13) or table_values(inputs, input_root, 15)
+    input_levels = table_values(inputs, input_root, 10)
+    for index, name in input_names.items():
+        level = input_levels.get(index)
+        if level is None:
+            continue
+        try:
+            amount = int(level)
+            state = "нет бумаги" if amount == 0 else "бумага есть" if amount > 0 or amount == -3 else "состояние неизвестно"
+        except ValueError:
+            state = "состояние неизвестно"
+        result["paper"].append({"source": name, "status": state})
+    alert_root = "1.3.6.1.2.1.43.18.1.1"
+    severities = table_values(alerts, alert_root, 2)
+    descriptions = table_values(alerts, alert_root, 8)
+    for index, severity in severities.items():
+        if severity not in {"3", "4"}:
+            continue
+        message = descriptions.get(index, "")
+        if message.startswith("0x"):
+            try:
+                message = bytes.fromhex(message[2:]).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                message = ""
+        result["errors"].append(message or "Активное предупреждение без описания")
+    return result
+
+
+def query_hp_status(hostname):
+    try:
+        import json5
+        opener = build_opener(HTTPSHandler(context=ssl._create_unverified_context()))
+        base = "https://" + hostname
+        _, body, _ = fetch(opener, base + "/sws/app/information/home/home.json")
+        data = json5.loads(body)
+        _, alerts_body, _ = fetch(opener, base + "/sws/app/information/activealert/activealert.json")
+        alerts = json5.loads(alerts_body)
+        result = {"model": data.get("identity", {}).get("model_name", "не указана"),
+                  "device_status": [{"device": "Принтер", "status": data.get("status", {}).get("status1", "неизвестно").strip()}],
+                  "paper": [], "toner": [], "errors": [], "source": base}
+        for key, label in (("black", "Чёрный"), ("cyan", "Голубой"), ("magenta", "Пурпурный"), ("yellow", "Жёлтый")):
+            item = data.get("toner_" + key, {})
+            level = item.get("remaining")
+            if item.get("opt") and data.get("GXI_TONER_" + key.upper() + "_VALID") and isinstance(level, (int, float)) and 0 <= level <= 20:
+                result["toner"].append({"color": label, "level_percent": level})
+        for key in ("tray1", "tray2", "tray3", "tray4", "tray5", "mp", "manual"):
+            item = data.get(key, {})
+            if item.get("opt") == 1:
+                warning = str(item.get("newError", "")).strip()
+                state = warning if warning else "готов; наличие бумаги неизвестно"
+                result["paper"].append({"source": key, "status": state})
+        for item in alerts.get("recordData", []):
+            message = next((str(item[k]) for k in ("desc", "description", "message", "alertName", "name") if item.get(k)), "Активное предупреждение МФУ")
+            result["errors"].append(message)
+        return result
+    except (ImportError, OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def load_printer_locations(path):
@@ -71,6 +218,51 @@ def load_printer_locations(path):
                 if match:
                     result[match.group()] = location
     return result
+
+
+def load_printer_catalog(path):
+    """Read printer number, manufacturer, and location from the workbook."""
+    if not path or not os.path.exists(path):
+        return {}
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    with zipfile.ZipFile(path) as workbook:
+        shared_root = ET.fromstring(workbook.read("xl/sharedStrings.xml"))
+        shared = ["".join(node.itertext()) for node in shared_root.findall(f"{ns}si")]
+        sheet = ET.fromstring(workbook.read("xl/worksheets/sheet1.xml"))
+    rows = []
+    for row in sheet.findall(f".//{ns}row"):
+        cells = {}
+        for cell in row.findall(f"{ns}c"):
+            match = re.match(r"([A-Z]+)", cell.get("r", ""))
+            value = cell.find(f"{ns}v")
+            if not match or value is None:
+                continue
+            text = value.text or ""
+            if cell.get("t") == "s":
+                text = shared[int(text)]
+            cells[match.group()] = text.strip()
+        rows.append(cells)
+    if len(rows) < 2:
+        return {}
+    catalog = {}
+    manufacturer_row, header_row = rows[0], rows[1]
+    for number_column, manufacturer in manufacturer_row.items():
+        if not manufacturer:
+            continue
+        location_column = chr(ord(number_column) + 1)
+        if header_row.get(number_column, "").strip() not in {"№", "N", "No"}:
+            continue
+        if header_row.get(location_column, "").casefold() != "где":
+            continue
+        for cells in rows[2:]:
+            number = cells.get(number_column, "")
+            number_match = re.search(r"\d+", number)
+            if number_match:
+                catalog[number_match.group()] = {
+                    "brand": manufacturer,
+                    "location": cells.get(location_column, "") or "не указано",
+                }
+    return catalog
 
 
 class PageParser(HTMLParser):
@@ -299,25 +491,68 @@ def query_device(hostname, args, suffix):
     # Суффикс передается сюда из одного экземпляра main и используется
     # повторно для каждого введенного имени МФУ.
     hostname = hostname.strip()
-    printer_number = re.fullmatch(r"prn(\d+)(?:\..*)?", hostname, re.I)
-    locations = load_printer_locations(getattr(args, "locations", None))
-    location = locations.get(str(int(printer_number.group(1)))) if printer_number else None
+    printer_number = re.fullmatch(r"(?:prn)?(\d+)(?:\..*)?", hostname, re.I)
+    number = str(int(printer_number.group(1))) if printer_number else None
+    catalog = load_printer_catalog(getattr(args, "locations", None))
+    location = catalog.get(number, {}).get("location") if number else None
+    if number and "." not in hostname:
+        hostname = "prn" + number
     if suffix and "." not in hostname:
         hostname += suffix if suffix.startswith(".") else "." + suffix
-    base = args.url or "http://" + hostname + ":8000"
+    brand = catalog.get(number, {}).get("brand", "") if number else ""
+    if args.url:
+        candidate_urls = [args.url]
+    elif brand.casefold() == "canon":
+        candidate_urls = ["http://" + hostname + ":8000"]
+    else:
+        candidate_urls = ["http://" + hostname + ":80", "https://" + hostname + ":443"]
+    if brand.casefold() in {"xerox", "kyocera", "hp"} and not args.url:
+        snmp_result = query_hp_status(hostname) if brand.casefold() == "hp" else query_snmp_status(hostname)
+        if snmp_result:
+            snmp_result["hostname"] = hostname
+            snmp_result["brand"] = brand
+            snmp_result["location"] = location
+            if args.as_json:
+                print(json.dumps(snmp_result, ensure_ascii=False, indent=2))
+            else:
+                print(f"МФУ: {hostname}")
+                print(f"Модель: {snmp_result['model']}")
+                print(f"Бренд: {brand or 'не указан'}")
+                print(f"Местоположение принтера: {location or 'не указано'}")
+                for item in snmp_result["device_status"]:
+                    print(f"{item['device']}: {item['status']}")
+                for item in snmp_result["paper"]:
+                    print(f"Бумага — {item['source']}: {item['status']}")
+                for item in snmp_result["toner"]:
+                    print(f"Низкий тонер — {item['color']}: {item['level_percent']}%")
+                if snmp_result["errors"]:
+                    print("Ошибки: " + "; ".join(snmp_result["errors"]))
+            return 0
+        print(f"Не удалось получить данные мониторинга {brand}. Проверьте доступность устройства и установку зависимостей из requirements.txt.", file=sys.stderr)
+        return 2
+    base = candidate_urls[0]
     parsed = urlparse(base)
     if not parsed.hostname:
         print("Некорректный hostname/URL", file=sys.stderr)
         return 2
     manager = HTTPPasswordMgrWithDefaultRealm()
     opener = build_opener(HTTPBasicAuthHandler(manager), HTTPCookieProcessor(CookieJar()))
-    try:
-        current, page, status = fetch(opener, base)
-    except HTTPError as exc:
-        if exc.code != 401: print(f"HTTP ошибка {exc.code}: {exc.reason}", file=sys.stderr); return 2
-        current, page, status = base, "", exc.code
-    except (URLError, TimeoutError) as exc:
-        print(f"Не удалось подключиться к {base}: {exc}", file=sys.stderr); return 2
+    last_error = None
+    for candidate in candidate_urls:
+        base = candidate
+        try:
+            current, page, status = fetch(opener, base)
+            break
+        except HTTPError as exc:
+            if exc.code == 401:
+                current, page, status = base, "", exc.code
+                break
+            last_error = exc
+        except (URLError, TimeoutError) as exc:
+            last_error = exc
+    else:
+        print(f"Не удалось подключиться к {', '.join(candidate_urls)}: {last_error}", file=sys.stderr)
+        return 2
     if status == 401 or re.search(r"<input[^>]+(?:password|passwd)", page, re.I):
         username = getattr(args, "username", None)
         password = getattr(args, "password", None)
@@ -338,10 +573,12 @@ def query_device(hostname, args, suffix):
         result = extract_canon_portal(page, current)
         result["hostname"] = parsed.hostname
         result["location"] = location
+        result["brand"] = catalog.get(number, {}).get("brand") if number else None
         if args.as_json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             print(f"МФУ: {result['hostname']}")
+            print(f"Бренд: {result.get('brand') or 'не указан'}")
             print(f"Модель: {result.get('model') or 'не указана'}")
             print(f"Местоположение принтера: {result['location'] or 'не указано'}")
             for item in result["device_status"]:
@@ -368,9 +605,10 @@ def query_device(hostname, args, suffix):
         if len(pages) >= 8: break
     result = extract(pages); result["hostname"] = parsed.hostname; result["source_pages"] = [u for u, _ in pages]
     result["location"] = location
+    result["brand"] = catalog.get(number, {}).get("brand") if number else None
     if args.as_json: print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        print(f"МФУ: {result['hostname']}\nСостояние: {result['state']}")
+        print(f"МФУ: {result['hostname']}\nБренд: {result['brand'] or 'не указан'}\nСостояние: {result['state']}")
         print(f"Местоположение принтера: {result['location'] or 'не указано'}")
         print("Тонер:", ", ".join(f"{x['name']} — {x['level_percent']}%" for x in result["toner"]) or "не найден")
         print("Ошибки:", "; ".join(result["errors"]) or "нет данных/ошибок")
@@ -381,9 +619,19 @@ def run_gui(args):
     root = tk.Tk()
     root.title("Статус МФУ")
     root.geometry("760x520")
+    background = None
+    background_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "фон.jpg")
+    if Image is not None and os.path.exists(background_path):
+        image = Image.open(background_path).convert("RGBA")
+        alpha = image.getchannel("A").point(lambda value: int(value * 0.4))
+        image.putalpha(alpha)
+        background = ImageTk.PhotoImage(image)
+        background_label = tk.Label(root, image=background, borderwidth=0)
+        background_label.place(relx=0, rely=0, relwidth=1, relheight=1)
     frame = ttk.Frame(root, padding=12); frame.pack(fill="both", expand=True)
+    frame.lift()
     fields = {}
-    labels = (("Суффикс FQDN", args.suffix or ""), ("МФУ", ""),
+    labels = (("Суффикс FQDN", args.suffix or ""), ("Номер МФУ", ""),
               ("URL (необязательно)", args.url or ""), ("Логин", ""), ("Пароль", ""))
     for row, (label, value) in enumerate(labels):
         label_widget = ttk.Label(frame, text=label)
@@ -396,6 +644,10 @@ def run_gui(args):
         fields[name][0].grid_remove()
         fields[name][1].grid_remove()
     frame.columnconfigure(1, weight=1)
+    catalog = load_printer_catalog(args.locations)
+    preview = tk.StringVar(value="")
+    preview_label = ttk.Label(frame, textvariable=preview)
+    preview_label.grid(row=1, column=2, sticky="w", padx=(8, 0), pady=4)
     output = tk.Text(frame, height=20, wrap="word"); output.grid(row=6, column=0, columnspan=2, sticky="nsew", pady=(12, 0))
     output.tag_configure("error", foreground="red")
     frame.rowconfigure(6, weight=1)
@@ -429,7 +681,7 @@ def run_gui(args):
         if failed: messagebox.showerror("Ошибка", text)
 
     def start_query():
-        hostname = fields["МФУ"][1].get().strip()
+        hostname = fields["Номер МФУ"][1].get().strip()
         if not hostname:
             messagebox.showwarning("Проверка", "Введите hostname МФУ")
             return
@@ -446,6 +698,17 @@ def run_gui(args):
             text = stdout.getvalue() or stderr.getvalue() or ("Готово" if code == 0 else "Ошибка подключения")
             root.after(0, finish, text, code != 0)
         threading.Thread(target=worker, daemon=True).start()
+
+    def update_preview(_event=None):
+        value = fields["Номер МФУ"][1].get().strip()
+        match = re.fullmatch(r"\d+", value)
+        if match and match.group() in catalog:
+            item = catalog[match.group()]
+            preview.set(f"Бренд: {item['brand']}   Местоположение: {item['location']}")
+        else:
+            preview.set("")
+
+    fields["Номер МФУ"][1].bind("<KeyRelease>", update_preview)
     button.configure(command=start_query)
     root.mainloop()
 
