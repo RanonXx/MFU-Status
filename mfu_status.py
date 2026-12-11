@@ -40,14 +40,14 @@ def query_snmp_status(hostname):
     """Read standard printer-MIB status, toner, and input-tray data."""
     try:
         from pysnmp.hlapi.v3arch.asyncio import (CommunityData, ContextData, ObjectIdentity,
-            ObjectType, SnmpEngine, UdpTransportTarget, bulk_walk_cmd, get_cmd)
+            ObjectType, SnmpEngine, UdpTransportTarget, next_cmd, get_cmd)
     except ImportError:
         return None
 
     async def read():
         engine = SnmpEngine()
-        target = await UdpTransportTarget.create((hostname, 161), timeout=2, retries=1)
-        community = CommunityData("public", mpModel=1)
+        target = await UdpTransportTarget.create((hostname, 161), timeout=3, retries=2)
+        community = CommunityData("public", mpModel=0)
         context = ContextData()
 
         async def get_value(oid):
@@ -61,16 +61,25 @@ def query_snmp_status(hostname):
 
         async def walk(root):
             values = {}
-            async for error, status, _, bindings in bulk_walk_cmd(
-                engine, community, target, context, 0, 25,
-                ObjectType(ObjectIdentity(root)), lexicographicMode=False):
-                if error or status:
+            current = root
+            for _ in range(256):
+                error, status, _, bindings = await next_cmd(
+                    engine, community, target, context,
+                    ObjectType(ObjectIdentity(current)))
+                if error or status or not bindings:
                     break
-                for oid, value in bindings:
-                    values[str(oid)] = value.prettyPrint()
+                oid, value = bindings[0]
+                current = str(oid)
+                if not current.startswith(root + "."):
+                    break
+                text = value.prettyPrint()
+                if not text.startswith("No Such"):
+                    values[current] = text
             return values
 
-        model = await get_value("1.3.6.1.2.1.25.3.2.1.3.1") or await get_value("1.3.6.1.2.1.1.1.0")
+        model = await get_value("1.3.6.1.2.1.25.3.2.1.3.1")
+        sys_description = await get_value("1.3.6.1.2.1.1.1.0")
+        model = model or sys_description
         hr_status = await get_value("1.3.6.1.2.1.25.3.5.1.1.1")
         supplies = await walk("1.3.6.1.2.1.43.11.1.1")
         inputs = await walk("1.3.6.1.2.1.43.8.2.1")
@@ -94,7 +103,13 @@ def query_snmp_status(hostname):
     max_levels = table_values(supplies, supply_root, 8)
     current_levels = table_values(supplies, supply_root, 9)
     result = {"model": model, "device_status": [], "paper": [], "toner": [], "errors": [], "source": "SNMP"}
-    status_names = {"1": "другое состояние", "2": "неизвестно", "3": "ожидание", "4": "печать", "5": "прогрев"}
+    status_names = {
+        "1": "неизвестно",
+        "2": "готово",
+        "3": "предупреждение",
+        "4": "тестирование",
+        "5": "недоступно",
+    }
     result["device_status"].append({"device": "Принтер", "status": status_names.get(hr_status, "неизвестно")})
     for index, description in descriptions.items():
         if description.startswith("0x"):
@@ -102,6 +117,8 @@ def query_snmp_status(hostname):
                 description = bytes.fromhex(description[2:]).decode("utf-8")
             except (ValueError, UnicodeDecodeError):
                 pass
+        if "waste" in description.casefold() or "отработан" in description.casefold():
+            continue
         if index not in current_levels or ("toner" not in description.casefold() and "тонер" not in description.casefold() and not re.match(r"TK-.*[CMYK]$", description, re.I)):
             continue
         try:
@@ -109,9 +126,16 @@ def query_snmp_status(hostname):
             if maximum > 0 and current >= 0:
                 percent = round(current * 100 / maximum)
                 match = re.search(r"(?:TK-\S+)([CMYK])$", description, re.I)
+                russian_colors = (("чёрн", "Чёрный"), ("черн", "Чёрный"), ("желт", "Жёлтый"),
+                                  ("жёлт", "Жёлтый"), ("пурпур", "Пурпурный"), ("голуб", "Голубой"),
+                                  ("циан", "Голубой"), ("black", "Чёрный"), ("yellow", "Жёлтый"),
+                                  ("magenta", "Пурпурный"), ("cyan", "Голубой"))
                 color = {"C": "Голубой", "M": "Пурпурный", "Y": "Жёлтый", "K": "Чёрный"}.get(match.group(1).upper(), description) if match else description
-                if not match and ("тонер-картридж" in description.casefold() or "toner cartridge" in description.casefold()):
-                    color = "Чёрный"
+                if not match:
+                    for marker, russian_color in russian_colors:
+                        if marker in description.casefold():
+                            color = russian_color
+                            break
                 if percent <= 20:
                     result["toner"].append({"color": color, "level_percent": percent})
                     result["errors"].append(f"Низкий уровень тонера: {color} — {percent}%")
@@ -142,7 +166,17 @@ def query_snmp_status(hostname):
                 message = bytes.fromhex(message[2:]).decode("utf-8")
             except (ValueError, UnicodeDecodeError):
                 message = ""
-        result["errors"].append(message or "Активное предупреждение без описания")
+            translations = {
+                "toner is low (black).": "Низкий уровень чёрного тонера.",
+                "toner is low (cyan).": "Низкий уровень голубого тонера.",
+                "toner is low (magenta).": "Низкий уровень пурпурного тонера.",
+                "toner is low (yellow).": "Низкий уровень жёлтого тонера.",
+                "paper is out (a3).": "Закончилась бумага A3.",
+                "paper is out (a4).": "Закончилась бумага A4.",
+                "fixing unit needs to be checked.": "Требуется проверить узел закрепления.",
+            }
+            normalized = message.casefold().strip()
+            result["errors"].append(translations.get(normalized, message or "Активное предупреждение без описания"))
     return result
 
 
@@ -506,8 +540,8 @@ def query_device(hostname, args, suffix):
         candidate_urls = ["http://" + hostname + ":8000"]
     else:
         candidate_urls = ["http://" + hostname + ":80", "https://" + hostname + ":443"]
-    if brand.casefold() in {"xerox", "kyocera", "hp"} and not args.url:
-        snmp_result = query_hp_status(hostname) if brand.casefold() == "hp" else query_snmp_status(hostname)
+    if brand.casefold() in {"canon", "xerox", "kyocera", "hp"} and not args.url:
+        snmp_result = query_snmp_status(hostname)
         if snmp_result:
             snmp_result["hostname"] = hostname
             snmp_result["brand"] = brand
